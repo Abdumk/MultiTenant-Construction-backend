@@ -192,7 +192,109 @@ const MaterialRequestSchema = new Schema(
   { timestamps: true }
 );
 const MaterialRequest = model("MaterialRequest", MaterialRequestSchema);
+const MaterialReturnItemSchema = new Schema(
+  {
+    materialId: {
+      type: Schema.Types.ObjectId,
+      ref: "Material",
+      required: true,
+    },
+    quantity: { type: Number, required: true },
+    remarks: String,
+  },
+  { _id: false }
+);
 
+const MaterialReturnSchema = new Schema(
+  {
+    projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true },
+    returnedById: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    items: [MaterialReturnItemSchema],
+    status: {
+      type: String,
+      enum: ["Pending Approval", "Approved", "Rejected"],
+      default: "Pending Approval",
+    },
+    company: { type: Schema.Types.ObjectId, ref: "Company", required: true },
+    visibleToRoles: {
+      type: [String],
+      default: [
+        "worker",
+        "storekeeper",
+        "engineer",
+        "pm",
+        "company_admin",
+        "platform_admin",
+      ],
+    },
+  },
+  { timestamps: true }
+);
+
+const MaterialReturn = model("MaterialReturn", MaterialReturnSchema);
+
+
+// ----------------- TOOLS & INVENTORY MODELS -----------------
+const ToolSchema = new Schema(
+{
+name: { type: String, required: true },
+brand: String,
+category: String,
+serial: String, // optional unique identifier
+condition: { type: String, default: "Good" },
+unit: { type: String, default: "piece" },
+defaultMinLevel: { type: Number, default: 1 },
+company: { type: Schema.Types.ObjectId, ref: "Company" },
+},
+{ timestamps: true }
+);
+const Tool = model("Tool", ToolSchema);
+
+
+const ToolInventorySchema = new Schema(
+{
+projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true },
+toolId: { type: Schema.Types.ObjectId, ref: "Tool", required: true },
+quantity: { type: Number, required: true, default: 0 },
+minLevel: { type: Number, default: 1 },
+company: { type: Schema.Types.ObjectId, ref: "Company", required: true },
+},
+{ timestamps: true }
+);
+ToolInventorySchema.index({ projectId: 1, toolId: 1 }, { unique: true });
+const ToolInventory = model("ToolInventory", ToolInventorySchema);
+
+
+const ToolStockTransactionSchema = new Schema(
+{
+projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true },
+toolId: { type: Schema.Types.ObjectId, ref: "Tool", required: true },
+type: { type: String, enum: ["in", "out", "adjustment"], required: true },
+quantity: { type: Number, required: true },
+conditionOnReturn: String,
+issuedById: { type: Schema.Types.ObjectId, ref: "User" },
+requestId: { type: Schema.Types.ObjectId, ref: "ToolRequest" },
+notes: String,
+company: { type: Schema.Types.ObjectId, ref: "Company", required: true },
+},
+{ timestamps: true }
+);
+const ToolStockTransaction = model("ToolStockTransaction", ToolStockTransactionSchema);
+
+const toolTransactionSchema = new mongoose.Schema({
+  projectId: { type: mongoose.Schema.Types.ObjectId, ref: "Project", required: true }, 
+  toolName: { type: String, required: true },
+  quantity: { type: Number, required: true },
+  requester: { type: String, required: true },
+  role: { type: String, enum: ["Worker", "Engineer", "PM", "Storekeeper"], required: true },
+  type: { type: String, enum: ["Request", "Return"], required: true },
+  condition: { type: String, enum: ["Good", "Damaged", "Lost", null], default: null },
+  status: { type: String, enum: ["Pending", "Approved", "Rejected"], default: "Pending" },
+  date: { type: Date, default: Date.now },
+  deletedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+});
+
+const ToolTransaction = mongoose.model("ToolTransaction", toolTransactionSchema);
 const NotificationSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
@@ -1537,7 +1639,460 @@ app.get(
   })
 );
 
-// ----------------- NOTIFICATIONS -----------------
+// // ----------------- MATERIAL RETURN ROUTES -----------------
+
+// Create return request
+app.post(
+  "/api/materialReturns",
+  authMiddleware(),
+  asyncHandler(async (req, res) => {
+    const { projectId, returnedBy, items } = req.body;
+    if (!projectId || !items || !items.length)
+      return res.status(400).json({ msg: "Missing fields" });
+
+    const returnDoc = new MaterialReturn({
+      projectId,
+      returnedById: req.user._id,
+      items,
+      company: req.user.company,
+      visibleToRoles: [
+        "worker",
+        "storekeeper",
+        "engineer",
+        "pm",
+        "company_admin",
+        "platform_admin",
+      ],
+    });
+
+    await returnDoc.save();
+
+    res.status(201).json(returnDoc);
+  })
+);
+
+app.get(
+  "/api/projects/:projectId/materialReturns",
+  authMiddleware(),
+  asyncHandler(async (req, res) => {
+    const role = req.user.role;
+    const returns = await MaterialReturn.find({
+      projectId: req.params.projectId,
+      // visibleToRoles: role,
+      visibleToRoles: { $in: [role] },
+    })
+      .populate("returnedById", "name")
+      .populate("items.materialId", "name unit brand");
+
+    res.json(returns);
+  })
+);
+
+// Approve return
+app.post(
+  "/api/materialReturns/:id/approve",
+  authMiddleware(["storekeeper", "company_admin", "platform_admin", "admin"]),
+  asyncHandler(async (req, res) => {
+    const ret = await MaterialReturn.findById(req.params.id);
+    if (!ret) return res.status(404).json({ msg: "Return not found" });
+
+    ret.status = "Approved";
+    await ret.save();
+
+    res.json(ret);
+  })
+);
+// Delete a return request
+app.delete(
+  "/api/materialReturns/:id",
+  authMiddleware(), // anyone logged in can delete their own
+  asyncHandler(async (req, res) => {
+    const ret = await MaterialReturn.findById(req.params.id);
+    if (!ret) return res.status(404).json({ msg: "Return not found" });
+
+    // ✅ Only the person who created it OR admin/storekeeper can delete
+    if (
+      ret.returnedById.toString() !== req.user._id.toString() &&
+      !["storekeeper", "company_admin", "platform_admin", "admin"].includes(
+        req.user.role
+      )
+    ) {
+      return res
+        .status(403)
+        .json({ msg: "Not authorized to delete this return." });
+    }
+
+    await ret.deleteOne();
+    res.json({ msg: "Return deleted successfully." });
+  })
+);
+// // END----------------- MATERIAL RETURN ROUTES -----------------
+
+
+// ----------------- TOOLS & TOOL INVENTORY -----------------
+// Create tool (company-specific catalogue)
+app.post(
+"/api/companies/:companyId/tools",
+authMiddleware(["company_admin", "platform_admin", "admin", "storekeeper"]),
+ensureSameCompany("params.companyId"),
+asyncHandler(async (req, res) => {
+const { name, brand, category, serial, condition, unit, defaultMinLevel } = req.body;
+if (!name) return res.status(400).json({ msg: "name required" });
+
+
+const tool = new Tool({
+name,
+brand,
+category,
+serial,
+condition: condition || "Good",
+unit: unit || "piece",
+defaultMinLevel: defaultMinLevel ?? 1,
+company: req.params.companyId,
+});
+await tool.save();
+res.status(201).json(tool);
+})
+);
+
+
+// List tools for company
+app.get(
+"/api/companies/:companyId/tools",
+authMiddleware(),
+ensureSameCompany("params.companyId"),
+asyncHandler(async (req, res) => {
+const tools = await Tool.find({ company: req.params.companyId });
+res.json(tools);
+})
+);
+
+
+// Fetch tools per project (inventory-aware)
+app.get(
+"/api/projects/:projectId/tools",
+authMiddleware(),
+asyncHandler(async (req, res) => {
+const inventory = await ToolInventory.find({ projectId: req.params.projectId }).populate("toolId");
+// return tool objects with inventory quantity
+const out = inventory.map((i) => ({
+...i.toolId.toObject(),
+quantity: i.quantity,
+minLevel: i.minLevel,
+projectId: i.projectId,
+}));
+res.json(out);
+})
+);
+
+// Inventory add/update (POST will create or increase stock)
+app.post(
+"/api/toolInventory",
+authMiddleware(["storekeeper", "company_admin", "platform_admin", "admin"]),
+asyncHandler(async (req, res) => {
+const { projectId, toolId, quantity, minLevel } = req.body;
+if (!projectId || !toolId || typeof quantity === "undefined") return res.status(400).json({ msg: "Missing fields" });
+
+
+const project = await Project.findById(projectId);
+if (!project) return res.status(404).json({ msg: "Project not found" });
+
+
+let userCompanyId = req.user.company?._id || req.user.company;
+const projectCompanyId = project.company;
+
+
+if (!["platform_admin", "admin"].includes(req.user.role)) {
+if (!userCompanyId || !projectCompanyId || String(userCompanyId) !== String(projectCompanyId)) {
+return res.status(403).json({ msg: "Forbidden" });
+}
+}
+
+
+let inv = await ToolInventory.findOne({ projectId, toolId });
+if (inv) {
+inv.quantity = Number(inv.quantity || 0) + Number(quantity);
+if (typeof minLevel !== "undefined") inv.minLevel = Number(minLevel);
+} else {
+const tool = await Tool.findById(toolId);
+const chosenMin = typeof minLevel !== "undefined" ? Number(minLevel) : tool?.defaultMinLevel ?? 1;
+inv = new ToolInventory({ projectId, toolId, quantity: Number(quantity), minLevel: chosenMin, company: projectCompanyId });
+}
+await inv.save();
+
+
+// Optionally notify low stock — you can reuse notifyLowStock with tool adaptation
+res.status(201).json(inv);
+})
+);
+
+
+// GET tool inventory (filter by companyId and optional projectId)
+app.get(
+"/api/toolInventory",
+authMiddleware(),
+asyncHandler(async (req, res) => {
+const { companyId, projectId } = req.query;
+let filter = {};
+
+
+if (["platform_admin", "admin"].includes(req.user.role)) {
+if (!companyId) return res.status(400).json({ msg: "companyId query parameter is required for platform_admin" });
+filter.company = companyId;
+} else {
+if (!req.user.company) return res.json([]);
+filter.company = req.user.company._id || req.user.company;
+}
+
+
+if (projectId) {
+filter.projectId = projectId;
+}
+
+
+const inventory = await ToolInventory.find(filter)
+.populate("projectId", "name")
+.populate("toolId", "name brand category unit");
+
+
+res.json(inventory);
+})
+);
+
+
+// Update tool inventory (set quantity/minLevel)
+app.put(
+"/api/toolInventory/:id",
+authMiddleware(["storekeeper", "company_admin", "platform_admin", "admin"]),
+asyncHandler(async (req, res) => {
+const inv = await ToolInventory.findById(req.params.id);
+if (!inv) return res.status(404).json({ msg: "Inventory not found" });
+
+
+if (req.user.role === "company_admin") {
+const userCompanyId = req.user.company?._id || req.user.company;
+if (String(inv.company) !== String(userCompanyId)) return res.status(403).json({ msg: "Forbidden" });
+}
+
+
+if (typeof req.body.quantity !== "undefined") inv.quantity = Number(req.body.quantity);
+if (typeof req.body.minLevel !== "undefined") inv.minLevel = Number(req.body.minLevel);
+
+
+await inv.save();
+res.json(inv);
+})
+);
+
+
+// Delete tool inventory
+app.delete(
+"/api/toolInventory/:id",
+authMiddleware(["storekeeper", "company_admin", "platform_admin", "admin"]),
+asyncHandler(async (req, res) => {
+const inv = await ToolInventory.findById(req.params.id);
+if (!inv) return res.status(404).json({ msg: "Inventory not found" });
+
+
+if (req.user.role === "company_admin") {
+const userCompanyId = req.user.company?._id || req.user.company;
+if (String(inv.company) !== String(userCompanyId)) return res.status(403).json({ msg: "Forbidden" });
+}
+
+
+await ToolInventory.deleteOne({ _id: inv._id });
+res.json({ msg: "Inventory deleted" });
+})
+);
+
+// POST /api/toolStockTransactions
+app.post(
+"/api/toolStockTransactions",
+authMiddleware(["storekeeper", "company_admin", "platform_admin", "admin"]),
+asyncHandler(async (req, res) => {
+const { projectId, toolId, type, quantity, conditionOnReturn, notes } = req.body;
+if (!projectId || !toolId || !type || typeof quantity === "undefined") return res.status(400).json({ msg: "Missing fields" });
+
+
+const project = await Project.findById(projectId);
+if (!project) return res.status(404).json({ msg: "Project not found" });
+
+
+if (!["platform_admin", "admin"].includes(req.user.role) && String(req.user.company) !== String(project.company)) {
+return res.status(403).json({ msg: "Forbidden" });
+}
+
+
+const txn = new ToolStockTransaction({ projectId, toolId, type, quantity, conditionOnReturn, notes, issuedById: req.user._id, company: project.company });
+await txn.save();
+
+
+// update inventory
+if (type === "out") {
+const inv = await ToolInventory.findOne({ projectId, toolId });
+if (inv) { inv.quantity = Number(inv.quantity) - Number(quantity); await inv.save(); }
+} else if (type === "in") {
+let inv = await ToolInventory.findOne({ projectId, toolId });
+if (!inv) {
+const tool = await Tool.findById(toolId);
+inv = new ToolInventory({ projectId, toolId, quantity: Number(quantity), minLevel: tool?.defaultMinLevel ?? 1, company: project.company });
+} else { inv.quantity = Number(inv.quantity) + Number(quantity); }
+await inv.save();
+}
+
+
+res.status(201).json(txn);
+})
+);
+// -----------------END TOOLS & TOOL INVENTORY -----------------
+
+
+
+// ----------------- TOOL REQUESTS & RETURNS (WORKFLOW) -----------------
+// ✅ Create a new tool request (now requires projectId and enforces company/project)
+app.post("/api/tools/request", authMiddleware(), asyncHandler(async (req, res) => {
+  try {
+    const { toolName, quantity, requester, role, projectId } = req.body;
+    if (!toolName || !projectId) return res.status(400).json({ message: "toolName and projectId required" });
+
+    const project = await Project.findById(projectId);
+    if (!project) return res.status(404).json({ message: "Project not found" });
+
+    // non-admins must belong to same company
+    if (!["platform_admin", "admin"].includes(req.user.role)) {
+      const userCompanyId = req.user.company?._id || req.user.company;
+      if (!userCompanyId || String(userCompanyId) !== String(project.company))
+        return res.status(403).json({ message: "Forbidden" });
+    }
+
+    const newRequest = new ToolTransaction({
+      toolName,
+      quantity,
+      requester,
+      role,
+      type: "Request",
+      status: "Pending",
+      projectId: project._id,
+      company: project.company,
+    });
+    await newRequest.save();
+    res.status(201).json(newRequest);
+  } catch (error) {
+    res.status(500).json({ message: "Error creating request", error });
+  }
+}));
+ 
+// // ✅ Return tool (requires projectId)
+app.post("/api/tools/return", authMiddleware(), asyncHandler(async (req, res) => {
+  try {
+    const { toolName, quantity, requester, role, condition, projectId } = req.body;
+    if (!toolName || !projectId) return res.status(400).json({ message: "toolName and projectId required" });
+
+    const project = await Project.findById(projectId);
+    if (!project) return res.status(404).json({ message: "Project not found" });
+
+    // allow return but ensure company matches for non-admin
+    if (!["platform_admin", "admin"].includes(req.user.role)) {
+      const userCompanyId = req.user.company?._id || req.user.company;
+      if (!userCompanyId || String(userCompanyId) !== String(project.company))
+        return res.status(403).json({ message: "Forbidden" });
+    }
+
+    const newReturn = new ToolTransaction({
+      toolName,
+      quantity,
+      requester,
+      role,
+      type: "Return",
+      condition,
+      status: "Pending",
+      projectId: project._id,
+      company: project.company,
+    });
+    await newReturn.save();
+    res.status(201).json(newReturn);
+  } catch (error) {
+    res.status(500).json({ message: "Error returning tool", error });
+  }
+}));
+
+// ✅ Fix this route
+app.get("/api/tools", async (req, res) => {
+  try {
+    const { projectId, companyId } = req.query;
+    const filter = {};
+
+    if (projectId) filter.projectId = projectId;
+    if (companyId) filter.company = companyId;
+
+    const data = await ToolTransaction.find(filter).sort({ date: -1 });
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ message: "Error fetching transactions", error });
+  }
+});
+
+// ✅ Approve / reject (validate txn.projectId and authorization)
+app.put("/api/tools/:id/approve", authMiddleware(), asyncHandler(async (req, res) => {
+  const { status } = req.body; // "Approved" or "Rejected"
+  const txn = await ToolTransaction.findById(req.params.id);
+  if (!txn) return res.status(404).json({ message: "Transaction not found" });
+
+  const userRole = req.user.role;
+  const userCompanyId = String(req.user.company?._id || req.user.company);
+  const userAssignedProjects = (req.user.assignedProjects || []).map(String);
+
+  // Only these roles can approve
+  if (!["platform_admin", "admin", "company_admin", "storekeeper"].includes(userRole))
+    return res.status(403).json({ message: "Forbidden" });
+
+  // platform_admin/admin can approve anything
+  if (!["platform_admin", "admin", "company_admin"].includes(userRole)) {
+    // company_admin: must match company
+    if (userRole === "company_admin" && String(txn.company) !== userCompanyId)
+      return res.status(403).json({ message: "Forbidden" });
+
+    // storekeeper: must match assigned projects
+    if (userRole === "storekeeper" && !userAssignedProjects.includes(String(txn.projectId)))
+      return res.status(403).json({ message: "Forbidden" });
+  }
+
+  txn.status = status;
+  await txn.save();
+  res.json(txn);
+}));
+
+// ✅ Delete a tool transaction (Admin → any; User → only own)
+app.delete("/api/tools/:id", authMiddleware(), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.id;
+    const userRole = req.user.role;
+
+    const tool = await ToolTransaction.findById(id);
+    if (!tool) return res.status(404).json({ message: "Transaction not found" });
+
+    // 🧱 Admin can delete any record
+    if (userRole === "admin" || userRole === "company_admin") {
+      await ToolTransaction.findByIdAndDelete(id);
+      return res.json({ message: "Transaction permanently deleted by admin" });
+    }
+
+    // 🧱 Normal users can delete only their own transactions
+    if (tool.requester !== userId && String(tool.requester?._id) !== String(userId)) {
+      return res.status(403).json({ message: "You can only delete your own transactions" });
+    }
+
+    await ToolTransaction.findByIdAndDelete(id);
+    res.json({ message: "Your transaction deleted successfully" });
+  } catch (error) {
+    console.error("Delete error:", error);
+    res.status(500).json({ message: "Error deleting transaction", error });
+  }
+});
+// -----------------END TOOL REQUESTS & RETURNS (WORKFLOW) -----------------
+
+// // ----------------- NOTIFICATIONS -----------------
 // notifyLowStock: sends notifications to storekeepers & company_admins of that company
 
 const notifyLowStock = async ({
